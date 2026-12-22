@@ -191,7 +191,8 @@ class History:
                         entry.update(status=RESTORED, dest=it["dest"])
                         restored += 1
                     else:
-                        separate_link(it["path"], it["mtime"], it["mode"])
+                        separate_link(it["path"], it["mtime"], it["mode"],
+                                      datetime.fromisoformat(it["updated"]).timestamp() + 1)
                         self._set_status(db, it["id"], SEPARATED)
                         entry.update(status=SEPARATED)
                         separated += 1

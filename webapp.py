@@ -17,8 +17,8 @@ Safety:
   * listens on 127.0.0.1 only, checks the Host header, and requires a per-run
     token on every API call, so other websites can't drive it;
   * the server only acts on paths that came from the current scan, refuses any
-    request that would remove every copy of a set, and skips files whose size
-    changed since the scan.
+    request that would remove every copy of a set, and compares contents again
+    right before acting, so files edited since the scan are left alone.
 """
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ from urllib.parse import urlparse
 from dedup_config import (APP_ROOT, DEFAULTS, WEB_EDITABLE, ConfigError, load_config,
                           save_settings)
 from dedup_core import (Cancelled, delete_file, file_meta, find_duplicates, format_report,
-                        move_to_dups, normalize_root, replace_with_hardlink, scan_options,
+                        hash_file, move_to_dups, normalize_root, replace_with_hardlink, scan_options,
                         summarize)
 from dedup_history import open_history, parse_ids
 
@@ -117,9 +117,10 @@ def run_scan(roots: list, min_size: int, note: str) -> None:
             JOB.state, JOB.error = "error", f"{type(e).__name__}: {e}"
 
 
-def _still_present(f: dict) -> bool:
+def _unchanged(path: str, g: dict) -> bool:
+    """The file still holds exactly what the scan found (its size and full contents)."""
     try:
-        return os.path.getsize(f["path"]) == f["size"]
+        return os.path.getsize(path) == g["size"] and hash_file(path) == g["hash"]
     except OSError:
         return False
 
@@ -144,11 +145,11 @@ def apply_actions(paths: list, mode: str) -> dict:
             keepers = [f for f in g["files"] if f["path"] not in selected]
             if not keepers:
                 raise ValueError(f"Refusing: set #{g['id']} would lose every copy. Keep at least one.")
-            present = [f for f in keepers if _still_present(f)]
-            if not present:
+            present = next((f for f in keepers if _unchanged(f["path"], g)), None)
+            if present is None:
                 raise ValueError(f"Set #{g['id']}: the copies marked 'keep' are gone or changed "
                                  "on disk. Rescan first.")
-            link_to[g["id"]] = present[0]["path"]
+            link_to[g["id"]] = present["path"]
 
         roots, dups_dir = result["roots"], cfg.dups_dir
         results, items, done_paths, freed = [], [], set(), 0
@@ -157,7 +158,8 @@ def apply_actions(paths: list, mode: str) -> dict:
             entry = {"path": p, "ok": False}
             item = {"path": p, "action": mode, "size": g["size"]}
             try:
-                if os.path.getsize(p) != g["size"]:
+                os.stat(p)                      # raises FileNotFoundError if it is gone
+                if not _unchanged(p, g):
                     entry["error"] = "file changed since the scan - skipped"
                 else:
                     item.update(file_meta(p))

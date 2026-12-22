@@ -1,0 +1,3 @@
+# The app itself needs nothing installed. For running the tests:
+#   pip install -r requirements-dev.txt   then   python -m pytest
+pytest

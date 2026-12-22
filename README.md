@@ -142,7 +142,7 @@ dups folder, or replaced with hard links. Nothing changes until you confirm.
 **History** and **Settings** work as described above.
 
 The server refuses to delete every copy of a set, to touch files outside the scan,
-or to act on a file whose size changed since the scan. It listens on 127.0.0.1 only and
+or to act on a file whose contents changed since the scan. It listens on 127.0.0.1 only and
 requires a per-session token, so other websites can't drive it.
 
 ## How duplicates are detected
@@ -152,3 +152,13 @@ Only files identical byte for byte are reported. Empty files, symlinks and extra
 links to the same data are ignored. The dups folder is always excluded from scans.
 
 On Linux under WSL, Windows paths like `C:\Data` are translated to `/mnt/c/Data`.
+
+## Tests
+
+```
+pip install -r requirements-dev.txt     # once
+python -m pytest
+```
+
+The tests work in temporary folders and never touch your files, settings or history. `xfailed` in the
+result counts known bugs: tests marked `KNOWN BUG`, which show a problem that hasn't been fixed yet.

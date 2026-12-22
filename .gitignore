@@ -22,3 +22,6 @@ zip'
 config.json
 history.db
 history.db-journal
+
+# Test runner
+.pytest_cache/

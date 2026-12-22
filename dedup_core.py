@@ -103,7 +103,7 @@ def scan_options(cfg) -> dict:
     }
 
 
-def _hash_file(path: str, limit: Optional[int] = None) -> str:
+def hash_file(path: str, limit: Optional[int] = None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         if limit is not None:
@@ -176,6 +176,9 @@ def _collect_files(roots: list[Path], min_size: int, exclude_paths: Iterable[Pat
         return True
 
     for root in roots:
+        if any(_is_within(Path(root).resolve(), e) for e in excluded):
+            errors.append(f"{root}: skipped, the dups folder is never scanned")
+            continue
         for dirpath, dirnames, filenames in os.walk(root, onerror=on_error):
             if cancel and cancel():
                 raise Cancelled()
@@ -242,7 +245,7 @@ def find_duplicates(roots: Roots, min_size: int = 1, exclude_paths: Iterable[Pat
         out = defaultdict(list)
         for f in files:
             try:
-                out[_hash_file(f["path"], limit)].append(f)
+                out[hash_file(f["path"], limit)].append(f)
             except OSError as e:
                 errors.append(f"{f['path']}: {e.strerror or e}")
             tick()
@@ -404,14 +407,23 @@ def restore_move(original: str, dest: str) -> None:
     shutil.move(dest, original)
 
 
-def separate_link(path: str, mtime: Optional[float] = None, mode: Optional[int] = None) -> bool:
+def separate_link(path: str, mtime: Optional[float] = None, mode: Optional[int] = None,
+                  linked_at: Optional[float] = None) -> bool:
     """Turn a hard-linked path back into its own separate copy of the data.
 
     Restores the modified time and permissions the file had before it was linked.
-    Returns False if the path was already a separate file (nothing to do).
+    Returns False if the path was already a separate file; it still gets its own modified
+    time and permissions back, because linking had given it the kept copy's. A file saved
+    again after `linked_at` is newer work and keeps its date.
     """
     st = os.stat(path)
     if st.st_nlink < 2:
+        if linked_at is not None and st.st_mtime > linked_at:
+            return False
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        if mode is not None:
+            os.chmod(path, mode)
         return False
     p = Path(path)
     tmp = p.with_name(f".{p.name}.dedup-{os.getpid()}.tmp")

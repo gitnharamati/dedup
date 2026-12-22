@@ -184,6 +184,8 @@ def run_dedup(roots, cfg, hist, args, note: str = "") -> int:
     summary = summarize(result)
     if not groups:
         print(f"No duplicates found among {result['files_scanned']:,} files.")
+        for e in result["errors"]:
+            print(f"warning: {e}", file=sys.stderr)
         run_id = hist.add_run("cli", "scan", result["roots"], settings, summary, note=note)
         print(f"Saved to history as #{run_id}.")
         return 0
