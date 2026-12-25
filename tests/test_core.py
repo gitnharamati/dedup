@@ -224,3 +224,10 @@ def test_report_lists_every_copy(pics, make):
 
 def test_sizes():
     assert [core.format_size(n) for n in (0, 1023, 1536, 5 * 1024 ** 3)] == ["0 B", "1023 B", "1.5 KB", "5.0 GB"]
+
+
+# --- folders from history ------------------------------------------------------------------------
+
+def test_existing_folders_are_split_from_missing_ones(pics, tmp_path):
+    gone = str(tmp_path / "gone")
+    assert core.existing_folders([str(pics), gone]) == ([pics], [gone])

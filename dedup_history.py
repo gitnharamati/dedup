@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Iterable, Optional
 
-from dedup_core import restore_move, separate_link
+from dedup_core import error_text, restore_move, separate_link
 
 SCHEMA_VERSION = 1
 
@@ -32,6 +32,26 @@ RESTORABLE = {("move", MOVED), ("link", LINKED)}
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+def _is_restorable(item: dict) -> bool:
+    return (item["action"], item["status"]) in RESTORABLE
+
+
+def _undo(item: dict) -> tuple[str, Optional[str]]:
+    """Undo one moved or linked file. Returns (new status, reason it couldn't be undone)."""
+    moved = item["action"] == "move"
+    try:
+        if moved:
+            restore_move(item["path"], item["dest"])
+            return RESTORED, None
+        separate_link(item["path"], item["mtime"], item["mode"],
+                      datetime.fromisoformat(item["updated"]).timestamp() + 1)
+        return SEPARATED, None
+    except FileNotFoundError as e:
+        return MISSING, error_text(e) if moved else "file no longer exists"
+    except OSError as e:
+        return FAILED, error_text(e)
 
 
 class History:
@@ -177,47 +197,35 @@ class History:
         with closing(self._connect()) as db:
             rows = [dict(r) for r in db.execute(
                 f"SELECT * FROM items WHERE run_id IN ({q}) ORDER BY run_id, id", ids)]
-        restored = separated = 0
+        undoable = [it for it in rows if _is_restorable(it)]
+        counts = {RESTORED: 0, SEPARATED: 0}
         problems, log = [], []
         with closing(self._connect()) as db, db:
-            for it in rows:
-                if (it["action"], it["status"]) not in RESTORABLE:
-                    continue
+            for it in undoable:
+                status, why = _undo(it)
                 entry = {"path": it["path"], "action": "restore", "size": it["size"]}
-                try:
-                    if it["action"] == "move":
-                        restore_move(it["path"], it["dest"])
-                        self._set_status(db, it["id"], RESTORED)
-                        entry.update(status=RESTORED, dest=it["dest"])
-                        restored += 1
-                    else:
-                        separate_link(it["path"], it["mtime"], it["mode"],
-                                      datetime.fromisoformat(it["updated"]).timestamp() + 1)
-                        self._set_status(db, it["id"], SEPARATED)
-                        entry.update(status=SEPARATED)
-                        separated += 1
-                except FileNotFoundError as e:
-                    why = e.strerror if it["action"] == "move" else "file no longer exists"
-                    self._set_status(db, it["id"], MISSING, why)
-                    problems.append(f"{it['path']}: {why}")
-                    entry.update(status=FAILED, error=why)
-                except OSError as e:
-                    why = e.strerror or str(e)
+                if status != FAILED:            # a failed file stays restorable, to try again
+                    self._set_status(db, it["id"], status, why)
+                if status in counts:
+                    counts[status] += 1
+                    entry["status"] = status
+                    if status == RESTORED:
+                        entry["dest"] = it["dest"]
+                else:
                     problems.append(f"{it['path']}: {why}")
                     entry.update(status=FAILED, error=why)
                 log.append(entry)
-        skipped_deleted = sum(1 for it in rows if it["status"] == DELETED)
         run_id = None
         if log:
-            # rows were read before anything changed, so this is the runs that had work to undo
-            undone = sorted({it["run_id"] for it in rows if (it["action"], it["status"]) in RESTORABLE})
-            roots = self.roots_for(undone)
-            note = "undo of " + ", ".join(f"#{i}" for i in undone)
-            run_id = self.add_run(source, "restore", roots, summary={
-                "restored": restored, "separated": separated, "failed": len(problems)},
-                items=log, note=note)
-        return {"restored": restored, "separated": separated, "problems": problems,
-                "run_id": run_id, "skipped_deleted": skipped_deleted}
+            undone = sorted({it["run_id"] for it in undoable})
+            run_id = self.add_run(
+                source, "restore", self.roots_for(undone),
+                summary={"restored": counts[RESTORED], "separated": counts[SEPARATED],
+                         "failed": len(problems)},
+                items=log, note="undo of " + ", ".join(f"#{i}" for i in undone))
+        return {"restored": counts[RESTORED], "separated": counts[SEPARATED], "problems": problems,
+                "run_id": run_id,
+                "skipped_deleted": sum(1 for it in rows if it["status"] == DELETED)}
 
     # ------------------------------------------------------------------ migration
     def import_legacy_manifest(self, manifest: Path) -> int:

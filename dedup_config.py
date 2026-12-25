@@ -79,33 +79,57 @@ def to_local_path(raw: str, base: Optional[Path] = None) -> Path:
     return p.resolve()
 
 
+def _is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _is_bool(value: Any) -> bool:
+    return isinstance(value, bool)
+
+
+def _is_text_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _one_of(choices: tuple) -> tuple:
+    return choices.__contains__, "one of " + ", ".join(choices)
+
+
+_TEXT = (_is_text, "a non-empty string")
+_BOOL = (_is_bool, "true or false")
+_TEXT_LIST = (_is_text_list, "a list of strings")
+
+# For every setting: a test its value must pass, and how to describe that in an error message.
+_RULES = {
+    "dups_dir": _TEXT,
+    "history_file": _TEXT,
+    "keep": _one_of(KEEP_STRATEGIES),
+    "min_size": (lambda v: _is_int(v) and v >= 0, "a whole number of bytes, 0 or more"),
+    "cli_action": _one_of(CLI_ACTIONS),
+    "web_action": _one_of(WEB_ACTIONS),
+    "exclude_dirs": _TEXT_LIST,
+    "exclude_files": _TEXT_LIST,
+    "skip_hidden": _BOOL,
+    "write_report": _BOOL,
+    "web_host": _TEXT,
+    "web_port": (lambda v: _is_int(v) and 1 <= v <= 65535, "a port number between 1 and 65535"),
+    "open_browser": _BOOL,
+}
+
+
 def _check(key: str, value: Any) -> Any:
     """Validate one setting; return the cleaned value or raise ConfigError."""
-    def need(cond, what):
-        if not cond:
-            raise ConfigError(f'"{key}" must be {what} (got {json.dumps(value)})')
-
-    if key in ("dups_dir", "history_file", "web_host"):
-        need(isinstance(value, str) and value.strip(), "a non-empty string")
+    is_valid, expected = _RULES[key]
+    if not is_valid(value):
+        raise ConfigError(f'"{key}" must be {expected} (got {json.dumps(value)})')
+    if isinstance(value, str):
         return value.strip()
-    if key == "keep":
-        need(value in KEEP_STRATEGIES, "one of " + ", ".join(KEEP_STRATEGIES))
-    elif key == "cli_action":
-        need(value in CLI_ACTIONS, "one of " + ", ".join(CLI_ACTIONS))
-    elif key == "web_action":
-        need(value in WEB_ACTIONS, "one of " + ", ".join(WEB_ACTIONS))
-    elif key == "min_size":
-        need(isinstance(value, int) and not isinstance(value, bool) and value >= 0,
-             "a whole number of bytes, 0 or more")
-    elif key == "web_port":
-        need(isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535,
-             "a port number between 1 and 65535")
-    elif key in ("exclude_dirs", "exclude_files"):
-        need(isinstance(value, list) and all(isinstance(v, str) for v in value),
-             "a list of strings")
+    if isinstance(value, list):
         return [v.strip() for v in value if v.strip()]
-    elif key in ("skip_hidden", "write_report", "open_browser"):
-        need(isinstance(value, bool), "true or false")
     return value
 
 

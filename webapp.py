@@ -35,14 +35,15 @@ from urllib.parse import urlparse
 
 from dedup_config import (APP_ROOT, DEFAULTS, WEB_EDITABLE, ConfigError, load_config,
                           save_settings)
-from dedup_core import (Cancelled, delete_file, file_meta, find_duplicates, format_report,
-                        hash_file, move_to_dups, normalize_root, replace_with_hardlink, scan_options,
-                        summarize)
+from dedup_core import (Cancelled, delete_file, error_text, existing_folders, file_meta,
+                        find_duplicates, format_report, hash_file, move_to_dups, normalize_root,
+                        replace_with_hardlink, scan_options, summarize)
 from dedup_history import open_history, parse_ids
 
 HTML_FILE = APP_ROOT / "index.html"
 TOKEN = secrets.token_urlsafe(24)
 ALLOWED_HOSTS: set[str] = set()     # filled in main()
+MAX_BODY_BYTES = 50 * 1024 * 1024
 
 
 class State:
@@ -125,36 +126,66 @@ def _unchanged(path: str, g: dict) -> bool:
         return False
 
 
+def _select_targets(paths: list, result: dict) -> dict[str, dict]:
+    """Map each selected path to its duplicate set, refusing paths the scan didn't report."""
+    index = {f["path"]: g for g in result["groups"] for f in g["files"]}
+    targets = list(dict.fromkeys(p for p in paths if isinstance(p, str)))
+    if not targets:
+        raise ValueError("Nothing selected.")
+    unknown = [p for p in targets if p not in index]
+    if unknown:
+        raise ValueError(f"Refusing: {len(unknown)} path(s) were not part of the scan results.")
+    return {p: index[p] for p in targets}
+
+
+def _verified_keepers(targets: dict[str, dict]) -> dict[int, str]:
+    """For each set, a copy that stays and is still intact (set id -> path); refuse if none."""
+    keepers = {}
+    for g in {g["id"]: g for g in targets.values()}.values():
+        kept = [f["path"] for f in g["files"] if f["path"] not in targets]
+        if not kept:
+            raise ValueError(f"Refusing: set #{g['id']} would lose every copy. Keep at least one.")
+        intact = next((p for p in kept if _unchanged(p, g)), None)
+        if intact is None:
+            raise ValueError(f"Set #{g['id']}: the copies marked 'keep' are gone or changed "
+                             "on disk. Rescan first.")
+        keepers[g["id"]] = intact
+    return keepers
+
+
+def _act_on(item: dict, keeper: str, roots: list, dups_dir: Path) -> None:
+    """Delete, move or link one file, filling in its history item; raises OSError on failure."""
+    path, mode = item["path"], item["action"]
+    item.update(file_meta(path))
+    if mode == "move":
+        item.update(status="moved", dest=str(move_to_dups(path, roots, dups_dir)))
+    elif mode == "link":
+        replace_with_hardlink(path, keeper)
+        item.update(status="linked", dest=keeper)
+    else:
+        delete_file(path)
+        item.update(status="deleted")
+
+
+def _drop_files(groups: list, gone: set) -> list:
+    """Take files off the list; sets left with a single copy are no longer duplicates."""
+    for g in groups:
+        g["files"] = [f for f in g["files"] if f["path"] not in gone]
+    return [g for g in groups if len(g["files"]) > 1]
+
+
 def apply_actions(paths: list, mode: str) -> dict:
     cfg, hist = APP.cfg, APP.hist
     with JOB.lock:
         result = JOB.result
         if JOB.state == "running" or not result:
             raise ValueError("No scan results - run a scan first.")
-        index = {f["path"]: g for g in result["groups"] for f in g["files"]}
-        targets = list(dict.fromkeys(p for p in paths if isinstance(p, str)))
-        if not targets:
-            raise ValueError("Nothing selected.")
-        unknown = [p for p in targets if p not in index]
-        if unknown:
-            raise ValueError(f"Refusing: {len(unknown)} path(s) were not part of the scan results.")
-
-        selected = set(targets)
-        link_to: dict[int, str] = {}             # group id -> path of the copy to link to
-        for g in {index[p]["id"]: index[p] for p in targets}.values():
-            keepers = [f for f in g["files"] if f["path"] not in selected]
-            if not keepers:
-                raise ValueError(f"Refusing: set #{g['id']} would lose every copy. Keep at least one.")
-            present = next((f for f in keepers if _unchanged(f["path"], g)), None)
-            if present is None:
-                raise ValueError(f"Set #{g['id']}: the copies marked 'keep' are gone or changed "
-                                 "on disk. Rescan first.")
-            link_to[g["id"]] = present["path"]
+        targets = _select_targets(paths, result)
+        keepers = _verified_keepers(targets)
 
         roots, dups_dir = result["roots"], cfg.dups_dir
-        results, items, done_paths, freed = [], [], set(), 0
-        for p in targets:
-            g = index[p]
+        results, items, gone, freed = [], [], set(), 0
+        for p, g in targets.items():
             entry = {"path": p, "ok": False}
             item = {"path": p, "action": mode, "size": g["size"]}
             try:
@@ -162,25 +193,17 @@ def apply_actions(paths: list, mode: str) -> dict:
                 if not _unchanged(p, g):
                     entry["error"] = "file changed since the scan - skipped"
                 else:
-                    item.update(file_meta(p))
-                    if mode == "move":
-                        entry["dest"] = str(move_to_dups(p, roots, dups_dir))
-                        item.update(status="moved", dest=entry["dest"])
-                    elif mode == "link":
-                        replace_with_hardlink(p, link_to[g["id"]])
-                        entry["dest"] = link_to[g["id"]]
-                        item.update(status="linked", dest=entry["dest"])
-                    else:
-                        delete_file(p)
-                        item.update(status="deleted")
+                    _act_on(item, keepers[g["id"]], roots, dups_dir)
                     entry["ok"] = True
+                    if "dest" in item:
+                        entry["dest"] = item["dest"]
             except FileNotFoundError:
                 entry["error"] = "file no longer exists"
-                done_paths.add(p)               # gone either way; drop it from the list
+                gone.add(p)                     # gone either way; drop it from the list
             except OSError as e:
-                entry["error"] = e.strerror or str(e)
+                entry["error"] = error_text(e)
             if entry["ok"]:
-                done_paths.add(p)
+                gone.add(p)
                 freed += g["size"]
             else:
                 item.update(status="failed", error=entry["error"])
@@ -192,14 +215,8 @@ def apply_actions(paths: list, mode: str) -> dict:
         run_id = hist.add_run("web", mode, roots, {"action": mode},
                               {"done": ok, "failed": len(results) - ok, "freed": freed},
                               items, note)
-
-        remaining = []
-        for g in result["groups"]:
-            g["files"] = [f for f in g["files"] if f["path"] not in done_paths]
-            if len(g["files"]) > 1:
-                remaining.append(g)
-        result["groups"] = remaining
-        return {"results": results, "freed": freed, "groups": remaining,
+        result["groups"] = _drop_files(result["groups"], gone)
+        return {"results": results, "freed": freed, "groups": result["groups"],
                 "dups_dir": str(dups_dir), "history_id": run_id}
 
 
@@ -240,7 +257,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
-        if n > 50 * 1024 * 1024:
+        if n > MAX_BODY_BYTES:
             raise ValueError("Request too large.")
         data = json.loads(self.rfile.read(n) or b"{}")
         if not isinstance(data, dict):
@@ -255,117 +272,148 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Select at least one history entry.")
         return parse_ids([str(x) for x in raw], APP.hist.existing_ids())
 
+    @staticmethod
+    def _min_size(body: dict) -> int:
+        value = body.get("min_size")
+        return APP.cfg["min_size"] if value is None else max(0, int(value))
+
     # ---------------------------------------------------------------- GET
     def do_GET(self):
         if not self._host_ok():
             return self._json(403, {"error": "Bad Host header"})
         path = urlparse(self.path).path
         if path in ("/", "/index.html"):
-            boot = json.dumps({"token": TOKEN, "sep": os.sep})
-            html = HTML_FILE.read_text(encoding="utf-8").replace(
-                "__CONFIG__", boot.replace("</", "<\\/"))
-            return self._send(200, html, "text/html; charset=utf-8")
+            return self._get_page()
         if not self._token_ok():
             return self._json(403, {"error": "Missing or bad token - reload the page."})
-        if path == "/api/status":
-            return self._json(200, JOB.status())
-        if path == "/api/result":
-            with JOB.lock:
-                return self._json(200, JOB.result or {})
-        if path == "/api/config":
-            return self._json(200, config_payload())
-        if path == "/api/history":
-            return self._json(200, {"runs": APP.hist.list_runs(), "path": str(APP.hist.path)})
+        if path in self.GET_ROUTES:
+            return self.GET_ROUTES[path](self)
         if path.startswith("/api/history/"):
-            try:
-                run = APP.hist.get_run(int(path.rsplit("/", 1)[1]))
-            except ValueError:
-                run = None
-            return self._json(200, run) if run else self._json(404, {"error": "No such history entry"})
-        if path == "/api/report.txt":
-            with JOB.lock:
-                if not JOB.result:
-                    return self._json(404, {"error": "No scan results"})
-                text = format_report(JOB.result)
-            return self._send(200, text, "text/plain; charset=utf-8",
-                              {"Content-Disposition": 'attachment; filename="duplicates.txt"'})
+            return self._get_history_run(path.rsplit("/", 1)[1])
         self._json(404, {"error": "Not found"})
 
+    def _get_page(self):
+        boot = json.dumps({"token": TOKEN, "sep": os.sep})
+        html = HTML_FILE.read_text(encoding="utf-8").replace(
+            "__CONFIG__", boot.replace("</", "<\\/"))
+        self._send(200, html, "text/html; charset=utf-8")
+
+    def _get_status(self):
+        self._json(200, JOB.status())
+
+    def _get_result(self):
+        with JOB.lock:
+            self._json(200, JOB.result or {})
+
+    def _get_config(self):
+        self._json(200, config_payload())
+
+    def _get_history(self):
+        self._json(200, {"runs": APP.hist.list_runs(), "path": str(APP.hist.path)})
+
+    def _get_history_run(self, run_id: str):
+        try:
+            run = APP.hist.get_run(int(run_id))
+        except ValueError:
+            run = None
+        if not run:
+            return self._json(404, {"error": "No such history entry"})
+        self._json(200, run)
+
+    def _get_report(self):
+        with JOB.lock:
+            if not JOB.result:
+                return self._json(404, {"error": "No scan results"})
+            text = format_report(JOB.result)
+        self._send(200, text, "text/plain; charset=utf-8",
+                   {"Content-Disposition": 'attachment; filename="duplicates.txt"'})
+
+    GET_ROUTES = {
+        "/api/status": _get_status,
+        "/api/result": _get_result,
+        "/api/config": _get_config,
+        "/api/history": _get_history,
+        "/api/report.txt": _get_report,
+    }
+
     # ---------------------------------------------------------------- POST
+    # Each handler takes the request body and returns the reply. ValueError becomes a
+    # 400 (bad request) and RuntimeError a 409 (busy).
     def do_POST(self):
         if not self._host_ok():
             return self._json(403, {"error": "Bad Host header"})
         if not self._token_ok():
             return self._json(403, {"error": "Missing or bad token - reload the page."})
-        path = urlparse(self.path).path
         try:
             body = self._body()
-        except (ValueError, json.JSONDecodeError) as e:
+        except ValueError as e:                 # includes invalid JSON
             return self._json(400, {"error": f"Bad request: {e}"})
-
+        handler = self.POST_ROUTES.get(urlparse(self.path).path)
+        if handler is None:
+            return self._json(404, {"error": "Not found"})
         try:
-            if path == "/api/scan":
-                raw = body.get("paths") or [body.get("path", "")]
-                if isinstance(raw, str):
-                    raw = [raw]
-                roots = [normalize_root(p) for p in raw if str(p).strip()]
-                if not roots:
-                    raise ValueError("No path given.")
-                min_size = body.get("min_size")
-                min_size = APP.cfg["min_size"] if min_size is None else max(0, int(min_size))
-                start_scan(roots, min_size)
-                return self._json(200, {"ok": True, "roots": [str(r) for r in roots]})
-
-            if path == "/api/cancel":
-                with JOB.lock:
-                    JOB.cancel = True
-                return self._json(200, {"ok": True})
-
-            if path == "/api/apply":
-                mode = body.get("mode") if body.get("mode") in ("move", "link") else "delete"
-                return self._json(200, apply_actions(body.get("paths") or [], mode))
-
-            if path == "/api/config":
-                updates = body.get("values") or {}
-                if not isinstance(updates, dict):
-                    raise ValueError("Expected settings to save.")
-                bad = [k for k in updates if k not in WEB_EDITABLE]
-                if bad:
-                    raise ValueError(f"These settings can only be changed in the config file: {', '.join(bad)}")
-                save_settings(updates, APP.config_arg)
-                APP.reload()
-                return self._json(200, config_payload())
-
-            if path == "/api/history/recheck":
-                ids = self._ids(body)
-                roots, missing = [], []
-                for r in APP.hist.roots_for(ids):
-                    try:
-                        roots.append(normalize_root(r))
-                    except ValueError:
-                        missing.append(r)
-                if not roots:
-                    raise ValueError("None of the selected entries' folders exist any more.")
-                min_size = body.get("min_size")
-                min_size = APP.cfg["min_size"] if min_size is None else max(0, int(min_size))
-                start_scan(roots, min_size, "recheck of " + ", ".join(f"#{i}" for i in ids))
-                return self._json(200, {"ok": True, "roots": [str(r) for r in roots],
-                                        "missing": missing})
-
-            if path == "/api/history/restore":
-                with JOB.lock:
-                    if JOB.state == "running":
-                        raise RuntimeError("Wait for the scan to finish first.")
-                return self._json(200, APP.hist.restore(self._ids(body), "web"))
-
-            if path == "/api/history/forget":
-                return self._json(200, {"removed": APP.hist.forget(self._ids(body))})
+            self._json(200, handler(self, body))
         except RuntimeError as e:
-            return self._json(409, {"error": str(e)})
+            self._json(409, {"error": str(e)})
         except (ValueError, TypeError) as e:
-            return self._json(400, {"error": str(e)})
+            self._json(400, {"error": str(e)})
 
-        self._json(404, {"error": "Not found"})
+    def _post_scan(self, body: dict) -> dict:
+        raw = body.get("paths") or [body.get("path", "")]
+        if isinstance(raw, str):
+            raw = [raw]
+        roots = [normalize_root(p) for p in raw if str(p).strip()]
+        if not roots:
+            raise ValueError("No path given.")
+        start_scan(roots, self._min_size(body))
+        return {"ok": True, "roots": [str(r) for r in roots]}
+
+    def _post_cancel(self, body: dict) -> dict:
+        with JOB.lock:
+            JOB.cancel = True
+        return {"ok": True}
+
+    def _post_apply(self, body: dict) -> dict:
+        mode = body.get("mode") if body.get("mode") in ("move", "link") else "delete"
+        return apply_actions(body.get("paths") or [], mode)
+
+    def _post_config(self, body: dict) -> dict:
+        updates = body.get("values") or {}
+        if not isinstance(updates, dict):
+            raise ValueError("Expected settings to save.")
+        bad = [k for k in updates if k not in WEB_EDITABLE]
+        if bad:
+            raise ValueError(f"These settings can only be changed in the config file: {', '.join(bad)}")
+        save_settings(updates, APP.config_arg)
+        APP.reload()
+        return config_payload()
+
+    def _post_recheck(self, body: dict) -> dict:
+        ids = self._ids(body)
+        roots, missing = existing_folders(APP.hist.roots_for(ids))
+        if not roots:
+            raise ValueError("None of the selected entries' folders exist any more.")
+        start_scan(roots, self._min_size(body), "recheck of " + ", ".join(f"#{i}" for i in ids))
+        return {"ok": True, "roots": [str(r) for r in roots], "missing": missing}
+
+    def _post_restore(self, body: dict) -> dict:
+        with JOB.lock:
+            if JOB.state == "running":
+                raise RuntimeError("Wait for the scan to finish first.")
+        return APP.hist.restore(self._ids(body), "web")
+
+    def _post_forget(self, body: dict) -> dict:
+        return {"removed": APP.hist.forget(self._ids(body))}
+
+    POST_ROUTES = {
+        "/api/scan": _post_scan,
+        "/api/cancel": _post_cancel,
+        "/api/apply": _post_apply,
+        "/api/config": _post_config,
+        "/api/history/recheck": _post_recheck,
+        "/api/history/restore": _post_restore,
+        "/api/history/forget": _post_forget,
+    }
 
 
 def main() -> int:

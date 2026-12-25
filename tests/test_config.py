@@ -141,3 +141,11 @@ def test_empty_path():
 def test_windows_paths_elsewhere_give_a_clear_message(raw):
     with pytest.raises(ValueError, match="Windows"):
         to_local_path(raw)
+
+
+# --- validation ----------------------------------------------------------------------------------
+
+def test_every_setting_has_a_rule_its_default_passes():
+    assert set(dc._RULES) == set(DEFAULTS)
+    for key, value in DEFAULTS.items():
+        assert dc._check(key, value) == value

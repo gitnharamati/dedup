@@ -192,6 +192,19 @@ def test_a_file_that_is_already_gone_is_reported(web, pics, two):
     assert "no longer exists" in res["results"][0]["error"] and res["groups"] == []
 
 
+def test_a_failed_action_is_recorded_and_the_file_stays(web, pics, two, hist, monkeypatch):
+    def fail(path):
+        raise PermissionError(13, "in use")
+    monkeypatch.setattr(webapp, "delete_file", fail)
+    web.scan(pics)
+    _, res = web.post("/api/apply", {"paths": [str(two[1])], "mode": "delete"})
+    assert res["results"] == [{"path": str(two[1]), "ok": False, "error": "in use"}]
+    assert two[1].exists() and len(res["groups"]) == 1
+    item = hist().get_run(res["history_id"])["items"][0]
+    assert (item["status"], item["error"], item["mtime"]) == ("failed", "in use", 2000)
+    assert item["mode"] is not None
+
+
 def test_nothing_to_act_on(web, pics, two):
     assert web.post("/api/apply", {"paths": [str(two[1])]})[0] == 400     # no scan yet
     web.scan(pics)
@@ -231,6 +244,16 @@ def test_settings_are_saved_and_used(web, app_folder):
 def test_settings_the_page_may_not_change(web, app_folder, values):
     assert web.post("/api/config", {"values": values})[0] == 400
     assert not (app_folder / "config.json").exists()
+
+
+def test_recheck_lists_folders_that_are_gone(web, pics, two, tmp_path):
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    web.scan(pics, gone)
+    gone.rmdir()
+    code, res = web.post("/api/history/recheck", {"ids": "all"})
+    assert code == 200 and res["roots"] == [str(pics)] and res["missing"] == [str(gone)]
+    web.wait()
 
 
 def test_history_recheck_and_forget(web, pics, two):

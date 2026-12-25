@@ -18,13 +18,16 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime
+from pathlib import Path
+from typing import Optional
 
 from dedup_config import (CLI_ACTIONS, KEEP_STRATEGIES, ConfigError, load_config,
                           save_settings, write_default_config)
-from dedup_core import (dups_name, file_meta, find_duplicates, format_report, format_size,
-                        move_to_dups, normalize_root, pick_keeper, replace_with_hardlink,
-                        scan_options, summarize, unique_path)
+from dedup_core import (dups_name, error_text, existing_folders, file_meta, find_duplicates,
+                        format_report, format_size, move_to_dups, normalize_root, pick_keeper,
+                        replace_with_hardlink, scan_options, summarize, unique_path)
 from dedup_history import open_history, parse_ids
 
 EXAMPLES = r"""
@@ -162,6 +165,89 @@ def print_run(hist, run_id: int, as_json=False) -> int:
 
 # --------------------------------------------------------------------------- scanning
 
+@dataclass
+class Outcome:
+    """What happened to the duplicates of one run."""
+    status: dict = field(default_factory=dict)      # path -> (label, note), for the report
+    items: list = field(default_factory=list)       # one entry per file acted on, for history
+    done: int = 0
+    failed: int = 0
+    freed: int = 0
+
+
+def _duplicates(groups: list, keep: str, outcome: Outcome):
+    """Yield (group, file, path of the kept copy) for every extra copy; mark the kept ones."""
+    for g in groups:
+        keep_i = pick_keeper(g["files"], keep)
+        keeper = g["files"][keep_i]["path"]
+        outcome.status[keeper] = ("KEEP", "")
+        for i, f in enumerate(g["files"]):
+            if i != keep_i:
+                yield g, f, keeper
+
+
+def preview_actions(result: dict, action: str, keep: str, dups_dir: Path) -> Outcome:
+    """Say what would happen to each duplicate, changing nothing."""
+    outcome = Outcome()
+    for _, f, _ in _duplicates(result["groups"], keep, outcome):
+        if action == "link":
+            note = "-> would become a hard link to the KEEP copy"
+        else:
+            note = f"-> would move to {dups_dir / dups_name(f['path'], result['roots'])}"
+        outcome.status[f["path"]] = ("DUP", note)
+    return outcome
+
+
+def apply_actions(result: dict, action: str, keep: str, dups_dir: Path) -> Outcome:
+    """Move or link every duplicate. A file that fails is recorded and the rest go on."""
+    outcome = Outcome()
+    for g, f, keeper in _duplicates(result["groups"], keep, outcome):
+        path = f["path"]
+        item = {"path": path, "action": action, "size": g["size"], "mtime": f["mtime"]}
+        try:
+            item.update(file_meta(path))
+            if action == "link":
+                replace_with_hardlink(path, keeper)
+                item.update(status="linked", dest=keeper)
+                outcome.status[path] = ("LINKED", "-> hard link to the KEEP copy")
+            else:
+                dest = move_to_dups(path, result["roots"], dups_dir)
+                item.update(status="moved", dest=str(dest))
+                outcome.status[path] = ("MOVED", f"-> {dest}")
+            outcome.done += 1
+            outcome.freed += g["size"]
+        except OSError as e:
+            why = error_text(e)
+            item.update(status="failed", error=why)
+            outcome.status[path] = ("FAILED", f"({why})")
+            outcome.failed += 1
+        outcome.items.append(item)
+    return outcome
+
+
+def write_report(report: str, dups_dir: Path) -> Optional[Path]:
+    """Save the report in the dups folder; warn and return None if that isn't possible."""
+    try:
+        dups_dir.mkdir(parents=True, exist_ok=True)
+        path = unique_path(dups_dir / f"report_{datetime.now():%Y%m%d_%H%M%S}.txt")
+        path.write_text(report, encoding="utf-8")
+        return path
+    except OSError as e:
+        print(f"warning: couldn't write the report to {dups_dir}: {error_text(e)}", file=sys.stderr)
+        return None
+
+
+def _print_outcome(outcome: Outcome, action: str, dups_dir: Path, run_id: int) -> None:
+    failures = f"; {outcome.failed} failed." if outcome.failed else "."
+    size = format_size(outcome.freed)
+    if action == "link":
+        print(f"Replaced {outcome.done:,} file(s) with hard links, freeing {size}{failures}")
+    else:
+        print(f"Moved {outcome.done:,} file(s) ({size}) to {dups_dir}{failures}")
+    if outcome.done:
+        print(f"Undo with:  python dedup.py --restore {run_id}")
+
+
 def run_dedup(roots, cfg, hist, args, note: str = "") -> int:
     action = "link" if args.link else (args.action or cfg["cli_action"])
     keep = args.keep or cfg["keep"]
@@ -179,10 +265,9 @@ def run_dedup(roots, cfg, hist, args, note: str = "") -> int:
         return 130
     progress.clear()
 
-    groups = result["groups"]
     settings = {"keep": keep, "min_size": opts["min_size"]}
     summary = summarize(result)
-    if not groups:
+    if not result["groups"]:
         print(f"No duplicates found among {result['files_scanned']:,} files.")
         for e in result["errors"]:
             print(f"warning: {e}", file=sys.stderr)
@@ -191,83 +276,80 @@ def run_dedup(roots, cfg, hist, args, note: str = "") -> int:
         return 0
 
     dups_dir = cfg.dups_dir
-    status, items, done, failed, freed = {}, [], 0, 0, 0
-    for g in groups:
-        keep_i = pick_keeper(g["files"], keep)
-        keeper = g["files"][keep_i]["path"]
-        for i, f in enumerate(g["files"]):
-            path = f["path"]
-            if i == keep_i:
-                status[path] = ("KEEP", "")
-                continue
-            if args.dry_run:
-                status[path] = ("DUP", "-> would become a hard link to the KEEP copy" if action == "link"
-                                else f"-> would move to {dups_dir / dups_name(path, result['roots'])}")
-                continue
-            item = {"path": path, "action": action, "size": g["size"], "mtime": f["mtime"]}
-            try:
-                item.update(file_meta(path))
-                if action == "link":
-                    replace_with_hardlink(path, keeper)
-                    item.update(status="linked", dest=keeper)
-                    status[path] = ("LINKED", "-> hard link to the KEEP copy")
-                else:
-                    dest = move_to_dups(path, result["roots"], dups_dir)
-                    item.update(status="moved", dest=str(dest))
-                    status[path] = ("MOVED", f"-> {dest}")
-                done += 1
-                freed += g["size"]
-            except OSError as e:
-                why = e.strerror or str(e)
-                item.update(status="failed", error=why)
-                status[path] = ("FAILED", f"({why})")
-                failed += 1
-            items.append(item)
+    handle = preview_actions if args.dry_run else apply_actions
+    outcome = handle(result, action, keep, dups_dir)
 
-    report = format_report(result, status)
-    report_path = None
-    if cfg["write_report"]:
-        try:
-            dups_dir.mkdir(parents=True, exist_ok=True)
-            report_path = unique_path(dups_dir / f"report_{datetime.now():%Y%m%d_%H%M%S}.txt")
-            report_path.write_text(report, encoding="utf-8")
-        except OSError as e:
-            print(f"warning: couldn't write the report to {dups_dir}: {e.strerror or e}",
-                  file=sys.stderr)
-            report_path = None
-
+    report = format_report(result, outcome.status)
+    report_path = write_report(report, dups_dir) if cfg["write_report"] else None
     if not args.quiet:
         print(report)
+
     if args.dry_run:
-        print(f"Dry run: {summary['duplicate_files']:,} duplicate file(s) in {len(groups):,} "
+        print(f"Dry run: {summary['duplicate_files']:,} duplicate file(s) in {summary['sets']:,} "
               f"set(s); nothing changed.")
         run_id = hist.add_run("cli", "scan", result["roots"], settings, summary,
                               note=(note + "; " if note else "") + "dry run")
     else:
         settings["action"] = action
-        summary.update({"done": done, "failed": failed, "freed": freed})
-        run_id = hist.add_run("cli", action, result["roots"], settings, summary, items, note)
-        if action == "link":
-            print(f"Replaced {done:,} file(s) with hard links, freeing {format_size(freed)}"
-                  + (f"; {failed} failed." if failed else "."))
-        else:
-            print(f"Moved {done:,} file(s) ({format_size(freed)}) to {dups_dir}"
-                  + (f"; {failed} failed." if failed else "."))
-        if done:
-            print(f"Undo with:  python dedup.py --restore {run_id}")
+        summary.update(done=outcome.done, failed=outcome.failed, freed=outcome.freed)
+        run_id = hist.add_run("cli", action, result["roots"], settings, summary, outcome.items, note)
+        _print_outcome(outcome, action, dups_dir, run_id)
     print(f"Saved to history as #{run_id}.")
     if report_path:
         print(f"Report: {report_path}")
-    return 1 if failed else 0
+    return 1 if outcome.failed else 0
+
+
+# --------------------------------------------------------------------------- history commands
+
+def restore_runs(hist, tokens: list) -> int:
+    res = hist.restore(parse_ids(tokens or ["all"], hist.existing_ids()), "cli")
+    deleted = (f"{res['skipped_deleted']} file(s) were permanently deleted and can't be restored."
+               if res["skipped_deleted"] else "")
+    if not res["run_id"]:
+        print("Nothing to undo in the selected run(s)." + (f" {deleted}" if deleted else ""))
+        return 0
+    print(f"Moved back {res['restored']} file(s); turned {res['separated']} hard link(s) "
+          "back into separate files.")
+    if deleted:
+        print(deleted)
+    for p in res["problems"]:
+        print("  not restored: " + p)
+    print(f"Saved to history as #{res['run_id']}.")
+    return 1 if res["problems"] else 0
+
+
+def recheck_runs(cfg, hist, args) -> int:
+    ids = parse_ids(args.recheck, hist.existing_ids())
+    roots, missing = existing_folders(hist.roots_for(ids))
+    for m in missing:
+        print(f"warning: folder no longer exists, skipped: {m}", file=sys.stderr)
+    if not roots:
+        print("error: none of the selected runs' folders exist any more.", file=sys.stderr)
+        return 2
+    return run_dedup(roots, cfg, hist, args, "recheck of " + ", ".join(f"#{i}" for i in ids))
+
+
+def history_command(cfg, hist, args) -> Optional[int]:
+    """Run the history option that was given; None if there was none."""
+    if args.history:
+        print_history(hist, args.limit, args.json)
+        return 0
+    if args.show is not None:
+        return print_run(hist, args.show, args.json)
+    if args.forget:
+        print(f"Removed {hist.forget(parse_ids(args.forget, hist.existing_ids()))} run(s) from history.")
+        return 0
+    if args.restore is not None:
+        return restore_runs(hist, args.restore)
+    if args.recheck:
+        return recheck_runs(cfg, hist, args)
+    return None
 
 
 # --------------------------------------------------------------------------- main
 
-def main(argv=None) -> int:
-    for stream in (sys.stdout, sys.stderr):        # don't crash on odd file names
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="replace")
-
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Find duplicate files and move the extra copies to the dups folder "
                     "(or replace them with hard links).",
@@ -298,6 +380,22 @@ def main(argv=None) -> int:
     c.add_argument("--set-dups-dir", metavar="PATH", help="permanently set the dups folder")
     c.add_argument("--show-config", action="store_true", help="print the settings in effect")
     c.add_argument("--init-config", action="store_true", help="create a config file with every default")
+    return ap
+
+
+def print_config(cfg) -> None:
+    print(f"Config file : {cfg.path}" + ("" if cfg.exists else "  (not created - all defaults)"))
+    print(f"Dups folder : {cfg.dups_dir}")
+    print(f"History file: {cfg.history_file}")
+    print(json.dumps(cfg.as_dict(), indent=2))
+
+
+def main(argv=None) -> int:
+    for stream in (sys.stdout, sys.stderr):        # don't crash on odd file names
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+    ap = build_parser()
     args = ap.parse_args(argv)
 
     try:
@@ -316,10 +414,7 @@ def main(argv=None) -> int:
         print(f"warning: {w}", file=sys.stderr)
 
     if args.show_config:
-        print(f"Config file : {cfg.path}" + ("" if cfg.exists else "  (not created - all defaults)"))
-        print(f"Dups folder : {cfg.dups_dir}")
-        print(f"History file: {cfg.history_file}")
-        print(json.dumps(cfg.as_dict(), indent=2))
+        print_config(cfg)
         return 0
 
     try:
@@ -329,47 +424,9 @@ def main(argv=None) -> int:
         return 2
 
     try:
-        if args.history:
-            print_history(hist, args.limit, args.json)
-            return 0
-        if args.show is not None:
-            return print_run(hist, args.show, args.json)
-        if args.forget:
-            ids = parse_ids(args.forget, hist.existing_ids())
-            print(f"Removed {hist.forget(ids)} run(s) from history.")
-            return 0
-        if args.restore is not None:
-            ids = parse_ids(args.restore or ["all"], hist.existing_ids())
-            res = hist.restore(ids, "cli")
-            if not res["run_id"]:
-                print("Nothing to undo in the selected run(s)."
-                      + (f" {res['skipped_deleted']} file(s) were permanently deleted and can't be restored."
-                         if res["skipped_deleted"] else ""))
-                return 0
-            print(f"Moved back {res['restored']} file(s); turned {res['separated']} hard link(s) "
-                  "back into separate files.")
-            if res["skipped_deleted"]:
-                print(f"{res['skipped_deleted']} file(s) were permanently deleted and can't be restored.")
-            for p in res["problems"]:
-                print("  not restored: " + p)
-            if res["run_id"]:
-                print(f"Saved to history as #{res['run_id']}.")
-            return 1 if res["problems"] else 0
-        if args.recheck:
-            ids = parse_ids(args.recheck, hist.existing_ids())
-            roots, missing = [], []
-            for r in hist.roots_for(ids):
-                try:
-                    roots.append(normalize_root(r))
-                except ValueError:
-                    missing.append(r)
-            for m in missing:
-                print(f"warning: folder no longer exists, skipped: {m}", file=sys.stderr)
-            if not roots:
-                print("error: none of the selected runs' folders exist any more.", file=sys.stderr)
-                return 2
-            note = "recheck of " + ", ".join(f"#{i}" for i in ids)
-            return run_dedup(roots, cfg, hist, args, note)
+        code = history_command(cfg, hist, args)
+        if code is not None:
+            return code
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2

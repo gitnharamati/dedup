@@ -54,6 +54,17 @@ def normalize_root(raw: str) -> Path:
     return p
 
 
+def existing_folders(raw_paths: Iterable[str]) -> tuple[list[Path], list[str]]:
+    """Split saved folder paths into (folders that still exist, paths that don't)."""
+    found, missing = [], []
+    for raw in raw_paths:
+        try:
+            found.append(normalize_root(raw))
+        except ValueError:
+            missing.append(raw)
+    return found, missing
+
+
 def _norm(p: Union[str, Path]) -> str:
     return os.path.normcase(os.path.normpath(str(p)))
 
@@ -80,6 +91,11 @@ def root_for(path: str, roots: Sequence[Union[str, Path]]) -> Path:
     """The scanned folder that contains `path` (deepest match)."""
     matches = [Path(r) for r in roots if _is_within(path, r)]
     return max(matches, key=lambda r: len(str(r))) if matches else Path(path).parent
+
+
+def error_text(e: OSError) -> str:
+    """The short reason for a file error, without the path."""
+    return e.strerror or str(e)
 
 
 def format_size(n: float) -> str:
@@ -161,7 +177,7 @@ def _collect_files(roots: list[Path], min_size: int, exclude_paths: Iterable[Pat
     count = 0
 
     def on_error(err: OSError):
-        errors.append(f"{getattr(err, 'filename', '?')}: {err.strerror or err}")
+        errors.append(f"{getattr(err, 'filename', '?')}: {error_text(err)}")
 
     def keep_dir(dirpath: str, d: str) -> bool:
         full = os.path.join(dirpath, d)
@@ -247,7 +263,7 @@ def find_duplicates(roots: Roots, min_size: int = 1, exclude_paths: Iterable[Pat
             try:
                 out[hash_file(f["path"], limit)].append(f)
             except OSError as e:
-                errors.append(f"{f['path']}: {e.strerror or e}")
+                errors.append(f"{f['path']}: {error_text(e)}")
             tick()
         return out
 
@@ -348,6 +364,28 @@ def move_to_dups(src: str, roots: Sequence[Union[str, Path]], dups_dir: Path) ->
     return dest
 
 
+def _temp_beside(path: str) -> Path:
+    """A temporary name in the same folder as `path`, so it can be swapped in atomically."""
+    p = Path(path)
+    return p.with_name(f".{p.name}.dedup-{os.getpid()}.tmp")
+
+
+def _swap_in(tmp: Path, path: str) -> None:
+    """Atomically replace `path` with `tmp`, even if `path` is read-only (Windows)."""
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        os.replace(tmp, path)
+
+
+def _discard(tmp: Path) -> None:
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+
+
 def replace_with_hardlink(dup: str, keeper: str) -> None:
     """Replace `dup` with a hard link to `keeper`, so both paths share one copy of the data.
 
@@ -364,8 +402,7 @@ def replace_with_hardlink(dup: str, keeper: str) -> None:
     if k_st.st_size != d_st.st_size or not filecmp.cmp(keeper, dup, shallow=False):
         raise OSError(errno.EINVAL, "contents differ from the kept copy - skipped")
 
-    d = Path(dup)
-    tmp = d.with_name(f".{d.name}.dedup-{os.getpid()}.tmp")
+    tmp = _temp_beside(dup)
     try:
         os.link(keeper, tmp)
     except OSError as e:
@@ -374,16 +411,9 @@ def replace_with_hardlink(dup: str, keeper: str) -> None:
             e.strerror = f"hard link failed ({e.strerror}); filesystem may not support hard links"
         raise
     try:
-        try:
-            os.replace(tmp, dup)
-        except PermissionError:
-            os.chmod(dup, stat.S_IWRITE | stat.S_IREAD)   # read-only dup on Windows
-            os.replace(tmp, dup)
-    except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        _swap_in(tmp, dup)
+    except BaseException:
+        _discard(tmp)
         raise
 
 
@@ -425,24 +455,16 @@ def separate_link(path: str, mtime: Optional[float] = None, mode: Optional[int] 
         if mode is not None:
             os.chmod(path, mode)
         return False
-    p = Path(path)
-    tmp = p.with_name(f".{p.name}.dedup-{os.getpid()}.tmp")
+    tmp = _temp_beside(path)
     try:
         shutil.copyfile(path, tmp)
         if mode is not None:
             os.chmod(tmp, mode)
         if mtime is not None:
             os.utime(tmp, (mtime, mtime))
-        try:
-            os.replace(tmp, path)
-        except PermissionError:
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)   # read-only link on Windows
-            os.replace(tmp, path)
+        _swap_in(tmp, path)
     except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        _discard(tmp)
         raise
     return True
 
