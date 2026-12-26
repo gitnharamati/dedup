@@ -105,6 +105,9 @@ What restore does:
   permissions they had before linking. This uses the disk space again.
 - **Deleted files** (web page only) are listed but can't be restored.
 
+Pressing Ctrl+C partway through is safe: the file being handled is finished, what was done is
+saved in history, and the rest are left alone. After stopping a restore, run it again to finish.
+
 A recheck uses the folders as they are now, with your current settings, and folders that no
 longer exist are skipped. A recheck runs the command line's normal action, so add `--dry-run`
 to only look. Restores are logged in history too.

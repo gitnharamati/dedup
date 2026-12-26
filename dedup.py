@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -75,6 +77,33 @@ class _Progress:
     def clear():
         sys.stderr.write("\r" + " " * 60 + "\r")
         sys.stderr.flush()
+
+
+class StopAfterFile:
+    """While active, Ctrl+C sets a flag instead of ending the program.
+
+    The file being handled is finished and what was done is saved in history, so
+    everything that was changed can still be undone.
+    """
+    def __init__(self):
+        self.requested = False
+        self._previous = None
+
+    def __call__(self) -> bool:
+        return self.requested
+
+    def _on_ctrl_c(self, signum, frame):
+        self.requested = True
+        print("\nStopping after this file ...", file=sys.stderr)
+
+    def __enter__(self):
+        if threading.current_thread() is threading.main_thread():   # only it may set handlers
+            self._previous = signal.signal(signal.SIGINT, self._on_ctrl_c)
+        return self
+
+    def __exit__(self, *exc):
+        if self._previous is not None:
+            signal.signal(signal.SIGINT, self._previous)
 
 
 # --------------------------------------------------------------------------- history output
@@ -173,6 +202,7 @@ class Outcome:
     done: int = 0
     failed: int = 0
     freed: int = 0
+    skipped: int = 0            # not handled, because of Ctrl+C
 
 
 def _duplicates(groups: list, keep: str, outcome: Outcome):
@@ -198,11 +228,15 @@ def preview_actions(result: dict, action: str, keep: str, dups_dir: Path) -> Out
     return outcome
 
 
-def apply_actions(result: dict, action: str, keep: str, dups_dir: Path) -> Outcome:
+def apply_actions(result: dict, action: str, keep: str, dups_dir: Path, stop: StopAfterFile) -> Outcome:
     """Move or link every duplicate. A file that fails is recorded and the rest go on."""
     outcome = Outcome()
     for g, f, keeper in _duplicates(result["groups"], keep, outcome):
         path = f["path"]
+        if stop():
+            outcome.status[path] = ("NOT DONE", "(stopped early)")
+            outcome.skipped += 1
+            continue
         item = {"path": path, "action": action, "size": g["size"], "mtime": f["mtime"]}
         try:
             item.update(file_meta(path))
@@ -244,6 +278,8 @@ def _print_outcome(outcome: Outcome, action: str, dups_dir: Path, run_id: int) -
         print(f"Replaced {outcome.done:,} file(s) with hard links, freeing {size}{failures}")
     else:
         print(f"Moved {outcome.done:,} file(s) ({size}) to {dups_dir}{failures}")
+    if outcome.skipped:
+        print(f"Stopped early: {outcome.skipped:,} duplicate(s) left where they were.")
     if outcome.done:
         print(f"Undo with:  python dedup.py --restore {run_id}")
 
@@ -276,8 +312,19 @@ def run_dedup(roots, cfg, hist, args, note: str = "") -> int:
         return 0
 
     dups_dir = cfg.dups_dir
-    handle = preview_actions if args.dry_run else apply_actions
-    outcome = handle(result, action, keep, dups_dir)
+    if args.dry_run:
+        outcome = preview_actions(result, action, keep, dups_dir)
+        note = (note + "; " if note else "") + "dry run"
+        run_id = hist.add_run("cli", "scan", result["roots"], settings, summary, note=note)
+    else:
+        settings["action"] = action
+        with StopAfterFile() as stop:            # Ctrl+C must not lose the record of what was done
+            outcome = apply_actions(result, action, keep, dups_dir, stop)
+            if outcome.skipped:
+                note = (note + "; " if note else "") + "stopped early"
+            run_id = hist.add_run("cli", action, result["roots"], settings,
+                                  {**summary, "done": outcome.done, "failed": outcome.failed,
+                                   "freed": outcome.freed}, outcome.items, note)
 
     report = format_report(result, outcome.status)
     report_path = write_report(report, dups_dir) if cfg["write_report"] else None
@@ -287,23 +334,22 @@ def run_dedup(roots, cfg, hist, args, note: str = "") -> int:
     if args.dry_run:
         print(f"Dry run: {summary['duplicate_files']:,} duplicate file(s) in {summary['sets']:,} "
               f"set(s); nothing changed.")
-        run_id = hist.add_run("cli", "scan", result["roots"], settings, summary,
-                              note=(note + "; " if note else "") + "dry run")
     else:
-        settings["action"] = action
-        summary.update(done=outcome.done, failed=outcome.failed, freed=outcome.freed)
-        run_id = hist.add_run("cli", action, result["roots"], settings, summary, outcome.items, note)
         _print_outcome(outcome, action, dups_dir, run_id)
     print(f"Saved to history as #{run_id}.")
     if report_path:
         print(f"Report: {report_path}")
+    if outcome.skipped:
+        return 130
     return 1 if outcome.failed else 0
 
 
 # --------------------------------------------------------------------------- history commands
 
 def restore_runs(hist, tokens: list) -> int:
-    res = hist.restore(parse_ids(tokens or ["all"], hist.existing_ids()), "cli")
+    ids = parse_ids(tokens or ["all"], hist.existing_ids())
+    with StopAfterFile() as stop:
+        res = hist.restore(ids, "cli", stop)
     deleted = (f"{res['skipped_deleted']} file(s) were permanently deleted and can't be restored."
                if res["skipped_deleted"] else "")
     if not res["run_id"]:
@@ -316,6 +362,9 @@ def restore_runs(hist, tokens: list) -> int:
     for p in res["problems"]:
         print("  not restored: " + p)
     print(f"Saved to history as #{res['run_id']}.")
+    if res["not_done"]:
+        print(f"Stopped early: {res['not_done']} file(s) still to restore. Run --restore again to finish.")
+        return 130
     return 1 if res["problems"] else 0
 
 

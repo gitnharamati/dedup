@@ -1,8 +1,12 @@
 """The command line, from arguments to files on disk."""
 
 import json
+import signal
 
 import pytest
+
+import dedup
+import dedup_history
 
 
 @pytest.fixture
@@ -87,8 +91,6 @@ def test_a_folder_inside_the_dups_folder_is_skipped_too(run, dups, make):
 
 
 def test_a_failed_move_is_reported_and_the_file_stays(run, pics, three, monkeypatch):
-    import dedup
-
     def fail(*args):
         raise PermissionError(13, "in use")
     monkeypatch.setattr(dedup, "move_to_dups", fail)
@@ -175,3 +177,51 @@ def test_init_and_show_config(run, app_folder):
 def test_mistakes_exit_with_2_and_a_message(run, args):
     code, _, err = run(*args)
     assert code == 2 and "error" in err
+
+
+# --- Ctrl+C partway through ----------------------------------------------------------------------
+
+def ctrl_c_after_first(monkeypatch, module, name):
+    """Press Ctrl+C just after the first file has been handled by module.name."""
+    real, calls = getattr(module, name), []
+
+    def wrapped(*args, **kw):
+        result = real(*args, **kw)
+        calls.append(args)
+        if len(calls) == 1:
+            signal.raise_signal(signal.SIGINT)
+        return result
+    monkeypatch.setattr(module, name, wrapped)
+
+
+def run_interrupted(run, *args):
+    try:
+        return run(*args)
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl+C ended the program before it saved what it had done")
+
+
+@pytest.mark.parametrize("action, function", [("move", "move_to_dups"), ("link", "replace_with_hardlink")])
+def test_ctrl_c_saves_the_files_already_done(run, pics, three, hist, monkeypatch, action, function):
+    with monkeypatch.context() as patch:
+        ctrl_c_after_first(patch, dedup, function)
+        code, out, _ = run_interrupted(run, pics, "--action", action)
+    assert code == 130 and "Stopped early" in out
+    entry = hist().get_run(hist().list_runs()[0]["id"])
+    assert len(entry["items"]) == 1 and "stopped early" in entry["note"]
+    before = signal.getsignal(signal.SIGINT)
+    assert before is signal.default_int_handler
+    assert run("--restore")[0] == 0
+    assert all(p.exists() for p in three)
+    assert len({p.stat().st_ino for p in three}) == 3
+
+
+def test_ctrl_c_during_restore_keeps_history_right(run, pics, three, monkeypatch):
+    run(pics)
+    with monkeypatch.context() as patch:
+        ctrl_c_after_first(patch, dedup_history, "restore_move")
+        code, out, _ = run_interrupted(run, "--restore")
+    assert code == 130 and "Stopped early" in out
+    code, out, _ = run("--restore")
+    assert code == 0 and "not restored" not in out
+    assert all(p.exists() for p in three)

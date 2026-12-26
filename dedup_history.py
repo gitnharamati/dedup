@@ -18,7 +18,7 @@ import sqlite3
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from dedup_core import error_text, restore_move, separate_link
 
@@ -183,16 +183,19 @@ class History:
         return [self.get_run(r["id"]) for r in reversed(self.list_runs())]
 
     # ------------------------------------------------------------------ undo
-    def restore(self, ids: Iterable[int], source: str = "cli") -> dict:
+    def restore(self, ids: Iterable[int], source: str = "cli",
+                stop: Callable[[], bool] = lambda: False) -> dict:
         """Undo every restorable file in the given runs.
 
         Moved files go back to their original location; linked files become separate
         copies again (with their original modified time and permissions). Deleted files
         can't be restored and are skipped. The restore itself is recorded as a new run.
+        `stop` is asked before each file; once it says yes, the rest are left for next time.
         """
         ids = list(ids)
         if not ids:
-            return {"restored": 0, "separated": 0, "problems": [], "run_id": None, "skipped_deleted": 0}
+            return {"restored": 0, "separated": 0, "problems": [], "run_id": None,
+                    "skipped_deleted": 0, "not_done": 0}
         q = ",".join("?" * len(ids))
         with closing(self._connect()) as db:
             rows = [dict(r) for r in db.execute(
@@ -202,6 +205,8 @@ class History:
         problems, log = [], []
         with closing(self._connect()) as db, db:
             for it in undoable:
+                if stop():
+                    break
                 status, why = _undo(it)
                 entry = {"path": it["path"], "action": "restore", "size": it["size"]}
                 if status != FAILED:            # a failed file stays restorable, to try again
@@ -217,14 +222,14 @@ class History:
                 log.append(entry)
         run_id = None
         if log:
-            undone = sorted({it["run_id"] for it in undoable})
+            undone = sorted({it["run_id"] for it in undoable[:len(log)]})
             run_id = self.add_run(
                 source, "restore", self.roots_for(undone),
                 summary={"restored": counts[RESTORED], "separated": counts[SEPARATED],
                          "failed": len(problems)},
                 items=log, note="undo of " + ", ".join(f"#{i}" for i in undone))
         return {"restored": counts[RESTORED], "separated": counts[SEPARATED], "problems": problems,
-                "run_id": run_id,
+                "run_id": run_id, "not_done": len(undoable) - len(log),
                 "skipped_deleted": sum(1 for it in rows if it["status"] == DELETED)}
 
     # ------------------------------------------------------------------ migration

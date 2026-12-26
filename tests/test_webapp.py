@@ -9,6 +9,7 @@ from http.server import ThreadingHTTPServer
 
 import pytest
 
+import dedup_history
 import webapp
 
 
@@ -265,3 +266,35 @@ def test_history_recheck_and_forget(web, pics, two):
     web.wait()
     assert web.post("/api/history/forget", {"ids": "all"})[1] == {"removed": 2}
     assert web.post("/api/history/forget", {"ids": []})[0] == 400
+
+
+# --- stopping the server -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("mode", ["move", "restore"])
+def test_stopping_the_server_waits_for_files_being_handled(web, pics, two, hist, monkeypatch, mode):
+    web.scan(pics)
+    call = "/api/apply", {"paths": [str(two[1])], "mode": "move"}
+    module, name = webapp, "move_to_dups"
+    if mode == "restore":
+        web.post(*call)
+        call = "/api/history/restore", {"ids": "all"}
+        module, name = dedup_history, "restore_move"
+    real, started, go_on = getattr(module, name), threading.Event(), threading.Event()
+
+    def slow(*args):
+        started.set()
+        go_on.wait(5)
+        return real(*args)
+    monkeypatch.setattr(module, name, slow)
+    request = threading.Thread(target=web.post, args=call)
+    request.start()
+    assert started.wait(5)
+    stopping = threading.Thread(target=webapp.wait_for_actions)
+    stopping.start()
+    stopping.join(0.2)
+    assert stopping.is_alive()
+    go_on.set()
+    stopping.join(5)
+    assert not stopping.is_alive()
+    assert hist().list_runs()[0]["action"] == mode
+    request.join()

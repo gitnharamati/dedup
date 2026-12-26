@@ -220,6 +220,12 @@ def apply_actions(paths: list, mode: str) -> dict:
                 "dups_dir": str(dups_dir), "history_id": run_id}
 
 
+def wait_for_actions() -> None:
+    """Wait until files being moved, linked, deleted or restored are done and in history."""
+    with JOB.lock:                      # held for the whole of every such action
+        pass
+
+
 def config_payload() -> dict:
     cfg = APP.cfg
     return {"values": cfg.as_dict(), "defaults": DEFAULTS, "editable": list(WEB_EDITABLE),
@@ -400,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
         with JOB.lock:
             if JOB.state == "running":
                 raise RuntimeError("Wait for the scan to finish first.")
-        return APP.hist.restore(self._ids(body), "web")
+            return APP.hist.restore(self._ids(body), "web")
 
     def _post_forget(self, body: dict) -> dict:
         return {"removed": APP.hist.forget(self._ids(body))}
@@ -467,7 +473,9 @@ def main() -> int:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopped.")
+        print("\nStopping. If files are being handled, they are finished first ...")
+        wait_for_actions()
+        print("Stopped.")
     finally:
         server.server_close()
     return 0
